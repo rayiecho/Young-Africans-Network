@@ -97,6 +97,66 @@ async function getFirestoreVolunteersForMonth(env, monthAbbrev) {
   return people;
 }
 
+// index.html's live hero/stats counters read config/publicStats, which used to only be
+// updated by manually running seed_stats.js (firebase-admin, local serviceAccount.json) -
+// nobody did that regularly, so the numbers went stale. Recomputed hourly instead via the
+// same Firestore REST bridge used above, so no separate credential is needed.
+async function runFirestoreQuery(env, accessToken, structuredQuery) {
+  const res = await fetch(
+    `https://firestore.googleapis.com/v1/projects/young-africans-network/databases/(default)/documents:runQuery`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + accessToken },
+      body: JSON.stringify({ structuredQuery })
+    }
+  );
+  if (!res.ok) throw new Error('Firestore query failed: ' + (await res.text()));
+  return await res.json();
+}
+
+async function refreshPublicStats(env) {
+  const accessToken = await getFirestoreAccessToken(env);
+
+  const userRows = await runFirestoreQuery(env, accessToken, {
+    from: [{ collectionId: 'users' }],
+    select: { fields: [{ fieldPath: 'country' }] }
+  });
+  let members = 0;
+  const countries = new Set();
+  for (const row of userRows) {
+    if (!row.document) continue;
+    members++;
+    const country = row.document.fields?.country?.stringValue;
+    if (country) countries.add(country);
+  }
+
+  const certRows = await runFirestoreQuery(env, accessToken, {
+    from: [{ collectionId: 'certificates' }],
+    where: { fieldFilter: { field: { fieldPath: 'status' }, op: 'EQUAL', value: { stringValue: 'approved' } } },
+    select: { fields: [{ fieldPath: 'status' }] }
+  });
+  const certs = certRows.filter(r => r.document).length;
+
+  const patchRes = await fetch(
+    `https://firestore.googleapis.com/v1/projects/young-africans-network/databases/(default)/documents/config/publicStats` +
+    `?updateMask.fieldPaths=members&updateMask.fieldPaths=countries&updateMask.fieldPaths=certs&updateMask.fieldPaths=updatedAt`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + accessToken },
+      body: JSON.stringify({
+        fields: {
+          members: { integerValue: String(members) },
+          countries: { integerValue: String(countries.size) },
+          certs: { integerValue: String(certs) },
+          updatedAt: { timestampValue: new Date().toISOString() }
+        }
+      })
+    }
+  );
+  if (!patchRes.ok) throw new Error('publicStats update failed: ' + (await patchRes.text()));
+  return { members, countries: countries.size, certs };
+}
+
 // Returns whether the send actually succeeded - swallows the error either way (callers
 // weren't checking a return value before, so this stays backward compatible with every
 // existing call site) but callers that DO care about real success/failure (e.g. the
@@ -1374,6 +1434,11 @@ export default {
   // Daily cron: reminds an assigned head at 5/3/1 days before their session if they
   // still haven't confirmed, without spamming - each tier only fires once.
   async scheduled(event, env, ctx) {
+    if (event.cron === '0 * * * *') {
+      await refreshPublicStats(env);
+      return;
+    }
+
     // 6-hours-before-7pm-CAT head alert: sessions always run 7pm CAT (UTC+2) = 17:00 UTC,
     // so this fires at 11:00 UTC same day - a separate cron tier from the 5/3/1-day
     // confirmation reminders below, checked first so it doesn't fall through to those.
