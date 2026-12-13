@@ -16,3 +16,4 @@ cf-backend/**/.dev.vars
 cf-backend/**/.wrangler/
 .wrangler/
 firebase-debug.log
+certificates/
